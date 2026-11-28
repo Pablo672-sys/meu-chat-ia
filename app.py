@@ -1,464 +1,760 @@
+
+import ast
 import datetime
 import json
+import operator
 import os
 import re
 import time
 import urllib.parse
+
 import requests
 import streamlit as st
 
-# ==========================================
-# 1. DEPENDÊNCIAS E CONFIGURAÇÃO DA PÁGINA
-# ==========================================
 try:
     from bs4 import BeautifulSoup
-
-    HAS_BS4 = True
 except ImportError:
-    HAS_BS4 = False
+    BeautifulSoup = None
+
+
+# =========================================================
+# CONFIGURAÇÃO
+# =========================================================
 
 st.set_page_config(
-    page_title="AI DO PABLO · Conversação Estilo ChatGPT",
+    page_title="AI DO PABLO",
     page_icon="🤖",
-    layout="centered",
-    initial_sidebar_state="expanded",
+    layout="wide"
 )
 
-st.markdown(
-    """
-    <style>
-    .stApp {
-        font-family: 'Inter', system-ui, -apple-system, sans-serif;
-    }
-    .hero-title {
-        background: linear-gradient(90deg, #2563eb 0%, #3b82f6 50%, #00c6ff 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        font-size: clamp(28px, 5vw, 44px);
-        font-weight: 800;
-        text-align: center;
-        letter-spacing: -1.5px;
-        margin-top: -10px;
-        margin-bottom: 5px;
-    }
-    .hero-subtitle {
-        color: #64748b;
-        font-size: clamp(12px, 3vw, 15px);
-        text-align: center;
-        margin-bottom: 25px;
-        font-weight: 500;
-    }
-    div[data-testid="stChatMessage"] {
-        border-radius: 16px !important;
-        padding: 16px !important;
-        margin-bottom: 12px !important;
-        box-shadow: 0 4px 15px rgba(0, 0, 0, 0.04);
-        border: 1px solid rgba(128, 128, 128, 0.12) !important;
-    }
-    div.stButton > button:first-child {
-        background: linear-gradient(135deg, #2563eb 0%, #3b82f6 100%);
-        color: #ffffff !important;
-        border: none !important;
-        border-radius: 10px !important;
-        font-weight: 600 !important;
-        padding: 10px 20px !important;
-    }
-    </style>
-""",
-    unsafe_allow_html=True,
-)
-
-st.markdown('<h1 class="hero-title">🤖 AI DO PABLO</h1>', unsafe_allow_html=True)
-st.markdown(
-    '<p class="hero-subtitle">Inteligência Fluida · Respostas Estilo ChatGPT · Busca Inteligente</p>',
-    unsafe_allow_html=True,
-)
-st.markdown("---")
-
-# ==========================================
-# 2. SISTEMA DE BANCO DE DADOS E LOGIN
-# ==========================================
 BANCO_USUARIOS = "usuarios_cadastrados.json"
 
+POLLINATIONS_TEXT = "https://text.pollinations.ai/"
+POLLINATIONS_IMAGE = "https://image.pollinations.ai/prompt/"
+
+SESSION_DEFAULTS = {
+    "logado": False,
+    "usuario_atual": "",
+    "chat_selecionado": "Chat Principal",
+    "mensagens": []
+}
+
+for chave, valor in SESSION_DEFAULTS.items():
+    if chave not in st.session_state:
+        st.session_state[chave] = valor
+
+
+# =========================================================
+# VISUAL
+# =========================================================
+
+st.markdown("""
+<style>
+.stApp {
+    background: #090d18;
+    color: #ffffff;
+}
+
+section[data-testid="stSidebar"] {
+    background: #10182a;
+}
+
+h1, h2, h3 {
+    color: #ffffff;
+}
+
+p, label {
+    color: #dce5ff;
+}
+
+.stButton > button {
+    background: linear-gradient(90deg, #635bff, #00b8ff);
+    color: white;
+    border: none;
+    border-radius: 12px;
+    font-weight: bold;
+    min-height: 42px;
+}
+
+.stButton > button:hover {
+    border: 1px solid #ffffff;
+    color: white;
+}
+
+div[data-testid="stChatMessage"] {
+    border-radius: 15px;
+    padding: 10px;
+    background: #111a2e;
+}
+
+div[data-testid="stChatInput"] {
+    border-radius: 15px;
+}
+
+.pablo-title {
+    text-align: center;
+    font-size: 44px;
+    font-weight: 900;
+    background: linear-gradient(90deg, #756bff, #00d4ff);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+}
+
+.pablo-subtitle {
+    text-align: center;
+    color: #9baed3;
+    margin-bottom: 25px;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# =========================================================
+# BANCO DE USUÁRIOS
+# =========================================================
 
 def carregar_usuarios():
     if os.path.exists(BANCO_USUARIOS):
         try:
-            with open(BANCO_USUARIOS, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
+            with open(BANCO_USUARIOS, "r", encoding="utf-8") as arquivo:
+                dados = json.load(arquivo)
+                if isinstance(dados, dict):
+                    return dados
+        except (json.JSONDecodeError, OSError):
             pass
-    return {"admin": "admin123"}
+
+    return {}
 
 
-def salvar_usuario(novo_usuario, nova_senha):
-    try:
-        usuarios = carregar_usuarios()
-        usuarios[novo_usuario] = nova_senha
-        with open(BANCO_USUARIOS, "w", encoding="utf-8") as f:
-            json.dump(usuarios, f, ensure_ascii=False, indent=4)
-    except Exception:
-        pass
+def salvar_usuarios(usuarios):
+    with open(BANCO_USUARIOS, "w", encoding="utf-8") as arquivo:
+        json.dump(usuarios, arquivo, ensure_ascii=False, indent=4)
 
 
-if "logado" not in st.session_state:
-    st.session_state.logado = False
-if "usuario_atual" not in st.session_state:
-    st.session_state.usuario_atual = ""
+# =========================================================
+# HISTÓRICO DE CONVERSAS
+# =========================================================
 
-if not st.session_state.logado:
-    st.markdown("### 🔐 Autenticação de Operador")
-    tab_login, tab_cadastro = st.tabs(["Fazer Login", "Criar Nova Conta"])
-
-    with tab_login:
-        with st.form("form_login"):
-            user_login = (
-                st.text_input("Usuário", placeholder="Seu nome de usuário")
-                .strip()
-                .lower()
-            )
-            pass_login = st.text_input(
-                "Senha", type="password", placeholder="Sua senha"
-            )
-            btn_entrar = st.form_submit_button(
-                "Entrar no Console", use_container_width=True
-            )
-
-            if btn_entrar:
-                usuarios_db = carregar_usuarios()
-                if (
-                    user_login in usuarios_db
-                    and usuarios_db[user_login] == pass_login
-                ):
-                    st.session_state.logado = True
-                    st.session_state.usuario_atual = user_login
-                    st.rerun()
-                else:
-                    st.error("❌ Usuário ou senha incorretos!")
-
-    with tab_cadastro:
-        with st.form("form_cadastro"):
-            novo_user = (
-                st.text_input("Novo Usuário", placeholder="Escolha seu usuário")
-                .strip()
-                .lower()
-            )
-            nova_pass = st.text_input(
-                "Nova Senha", type="password", placeholder="Escolha sua senha"
-            )
-            btn_cadastrar = st.form_submit_button(
-                "Criar Registro", use_container_width=True
-            )
-
-            if btn_cadastrar:
-                usuarios_db = carregar_usuarios()
-                if novo_user in usuarios_db:
-                    st.error("⚠️ Este usuário já existe.")
-                elif len(novo_user) < 3 or len(nova_pass) < 3:
-                    st.warning("⚠️ Mínimo de 3 caracteres.")
-                else:
-                    salvar_usuario(novo_user, nova_pass)
-                    st.success("✅ Conta criada! Faça login na aba ao lado.")
-
-    st.stop()
+def arquivo_chats(usuario):
+    nome_seguro = re.sub(r"[^a-zA-Z0-9_-]", "_", usuario)
+    return f"chats_salvos_{nome_seguro}.json"
 
 
-# ==========================================
-# 3. GERENCIADOR DE HISTÓRICO
-# ==========================================
 def carregar_todos_chats(usuario):
-    arquivo = f"chats_salvos_{usuario}.json"
-    if os.path.exists(arquivo):
+    caminho = arquivo_chats(usuario)
+
+    if os.path.exists(caminho):
         try:
-            with open(arquivo, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
+            with open(caminho, "r", encoding="utf-8") as arquivo:
+                dados = json.load(arquivo)
+                if isinstance(dados, dict):
+                    return dados
+        except (json.JSONDecodeError, OSError):
             pass
+
     return {"Chat Principal": []}
 
 
-def salvar_todos_chats(usuario, todos_chats):
-    try:
-        with open(f"chats_salvos_{usuario}.json", "w", encoding="utf-8") as f:
-            json.dump(todos_chats, f, ensure_ascii=False, indent=4)
-    except Exception:
-        pass
+def salvar_todos_chats(usuario, chats):
+    with open(arquivo_chats(usuario), "w", encoding="utf-8") as arquivo:
+        json.dump(chats, arquivo, ensure_ascii=False, indent=4)
 
 
-# ==========================================
-# 4. FERRAMENTA DE PESQUISA COM FILTRO LIMPO
-# ==========================================
+# =========================================================
+# PESQUISA NA INTERNET
+# =========================================================
+
 @st.cache_data(show_spinner=False, ttl=1800)
 def pesquisar_na_web(termo):
-    if not HAS_BS4 or len(termo.strip()) < 2:
-        return ""
+    url = "https://html.duckduckgo.com/html/"
+
     try:
-        url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(termo)}"
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        res = requests.get(url, headers=headers, timeout=5)
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, "html.parser")
-            snippets = []
-            for a in soup.find_all("a", class_="result__snippet")[:4]:
-                texto = a.get_text().strip()
+        resposta = requests.get(
+            url,
+            params={"q": termo},
+            headers={
+                "User-Agent": "Mozilla/5.0"
+            },
+            timeout=12
+        )
 
-                texto = re.sub(
-                    r"^(\d{1,2}\s+de\s+[a-zA-ZçÁ-ú]+\.?\s+de\s+\d{4}|\d{2}/\d{2}/\d{4})\s*[-•—:\s]*",
-                    "",
-                    texto,
-                    flags=re.IGNORECASE,
+        resposta.raise_for_status()
+
+        if BeautifulSoup is None:
+            return "A pesquisa foi acessada, mas a biblioteca beautifulsoup4 não está instalada."
+
+        soup = BeautifulSoup(resposta.text, "html.parser")
+
+        resultados = []
+
+        for item in soup.select(".result")[:5]:
+            titulo = item.select_one(".result__title")
+            trecho = item.select_one(".result__snippet")
+
+            if titulo and trecho:
+                resultados.append(
+                    f"TÍTULO: {titulo.get_text(' ', strip=True)}\n"
+                    f"RESUMO: {trecho.get_text(' ', strip=True)}"
                 )
 
-                texto = re.sub(
-                    r"^(olá|ola|fala)\s*,?\s*(pessoal|galera|todos)\s*[-•—:\!\?\,\s]*",
-                    "",
-                    texto,
-                    flags=re.IGNORECASE,
-                )
+        if not resultados:
+            return "Não encontrei resultados úteis para essa pesquisa."
 
-                if texto and len(texto) > 15:
-                    snippets.append(f"• {texto}")
-            return "\n".join(snippets)
+        return "\n\n".join(resultados)
+
+    except requests.RequestException as erro:
+        return f"Não consegui pesquisar na internet: {erro}"
+
+
+def precisa_pesquisar_na_web(texto):
+    texto = texto.lower().strip()
+
+    palavras = [
+        "pesquise", "pesquisar", "procure", "procura",
+        "na internet", "notícias", "noticia",
+        "atualmente", "hoje", "preço", "quanto custa",
+        "quem criou", "quem inventou", "quando lançou",
+        "quando lancou", "últimas novidades", "últimas notícias",
+        "site oficial", "fonte", "pesquisa sobre"
+    ]
+
+    return any(palavra in texto for palavra in palavras)
+
+
+# =========================================================
+# CÁLCULOS SEGUROS
+# =========================================================
+
+OPERADORES = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.Mod: operator.mod,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos
+}
+
+
+def avaliar_conta(no):
+    if isinstance(no, ast.Constant):
+        if isinstance(no.value, (int, float)) and not isinstance(no.value, bool):
+            return no.value
+
+    if isinstance(no, ast.BinOp):
+        tipo = type(no.op)
+
+        if tipo not in OPERADORES:
+            raise ValueError("Operação não permitida.")
+
+        esquerda = avaliar_conta(no.left)
+        direita = avaliar_conta(no.right)
+
+        if isinstance(no.op, ast.Pow) and abs(direita) > 10:
+            raise ValueError("Expoente muito grande.")
+
+        resultado = OPERADORES[tipo](esquerda, direita)
+
+        if abs(resultado) > 10**100:
+            raise ValueError("Resultado muito grande.")
+
+        return resultado
+
+    if isinstance(no, ast.UnaryOp):
+        tipo = type(no.op)
+
+        if tipo not in OPERADORES:
+            raise ValueError("Operação não permitida.")
+
+        return OPERADORES[tipo](avaliar_conta(no.operand))
+
+    raise ValueError("Expressão não permitida.")
+
+
+def resolver_calculo(texto):
+    texto_limpo = texto.lower().strip()
+
+    texto_limpo = re.sub(
+        r"^(quanto é|quanto e|calcule|calcula|resolva|resolva a conta)\s*",
+        "",
+        texto_limpo
+    )
+
+    texto_limpo = texto_limpo.replace(",", ".")
+    texto_limpo = texto_limpo.replace("×", "*")
+    texto_limpo = texto_limpo.replace("÷", "/")
+    texto_limpo = texto_limpo.replace("^", "**")
+
+    if not re.fullmatch(r"[0-9+\-*/().%\s*]+", texto_limpo):
+        return None
+
+    if not re.search(r"[+\-*/%]", texto_limpo):
+        return None
+
+    try:
+        arvore = ast.parse(texto_limpo, mode="eval")
+        resultado = avaliar_conta(arvore.body)
+
+        return f"O resultado é **{resultado:,}**.".replace(",", ".")
+
     except Exception:
-        pass
-    return ""
+        return None
 
 
-def gerar_url_imagem(prompt_texto):
-    encoded_prompt = urllib.parse.quote(prompt_texto)
+# =========================================================
+# GERAÇÃO DE IMAGENS
+# =========================================================
+
+def gerar_url_imagem(prompt):
+    texto = urllib.parse.quote(prompt)
+
     seed = int(time.time())
-    return f"https://image.pollinations.ai/prompt/{encoded_prompt}?seed={seed}&width=1024&height=1024&model=flux&nologo=true"
+
+    return (
+        f"{POLLINATIONS_IMAGE}{texto}"
+        f"?width=1024&height=1024"
+        f"&seed={seed}&nologo=true"
+    )
 
 
-# ==========================================
-# 5. CÉREBRO INTELIGENTE DE PROCESSAMENTO
-# ==========================================
-def precisa_pesquisar_na_web(p_clean):
-    frases_apenas_chat = [
-        "você é legal", "voce e legal", "você é incrivel", "voce e incrivel",
-        "gostei de você", "gostei de voce", "você é top", "voce e top",
-        "te amo", "muito bom", "obrigado", "valeu", "vlw", "tmj", "brigado",
-        "tudo bem", "como vai", "quem é você", "quem e voce", "qual seu nome",
-        "oi", "olá", "ola", "e ai", "fala", "salve", "boa tarde", "bom dia", "boa noite"
-    ]
-    
-    if any(f in p_clean for f in frases_apenas_chat):
-        return False
-        
-    palavras_chave_busca = [
-        "quando", "onde", "quem foi", "quem é o", "quem e o", "lançou", "lancamento",
-        "historia", "história", "noticia", "notícia", "preço", "como funciona",
-        "oque aconteceu", "o que aconteceu", "pesquise", "busque", "site", "filme", "jogo"
-    ]
-    
-    return any(p in p_clean for p in palavras_chave_busca) or len(p_clean.split()) > 6
-
+# =========================================================
+# CONEXÃO COM A INTELIGÊNCIA ARTIFICIAL
+# =========================================================
 
 def chamar_ia_suprema(historico_mensagens, prompt_usuario):
-    p_clean = prompt_usuario.lower().strip()
 
-    if any(h in p_clean for h in ["que horas", "hora é", "horas sao", "horas são"]):
-        hora_atual = datetime.datetime.now().strftime("%H:%M")
-        return f"Agora são **{hora_atual}**."
+    prompt_usuario = prompt_usuario.strip()
 
-    conta_limpa = (
-        p_clean.replace("quanto é", "")
-        .replace("quanto e", "")
-        .replace("?", "")
-        .strip()
-    )
-    if re.match(r"^[0-9\s\+\-\*\/\.\(\)]+$", conta_limpa) and any(
-        op in conta_limpa for op in ["+", "-", "*", "/"]
-    ):
-        try:
-            resultado = eval(conta_limpa)
-            return f"O resultado é **{resultado}**."
-        except Exception:
-            pass
+    if not prompt_usuario:
+        return "Pode mandar sua pergunta! 😄"
+
+    agora = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    # Resposta rápida de horário
+    if any(x in prompt_usuario.lower() for x in [
+        "que horas são", "que horas sao", "horário atual",
+        "horario atual"
+    ]):
+        return f"Agora são {datetime.datetime.now().strftime('%H:%M')}! ⏰"
+
+    # Cálculos
+    calculo = resolver_calculo(prompt_usuario)
+
+    if calculo:
+        return calculo
 
     contexto_web = ""
-    if precisa_pesquisar_na_web(p_clean):
-        contexto_web = pesquisar_na_web(prompt_usuario)
 
-    sys_prompt = (
-        "Você é a AI DO PABLO, um assistente virtual e engenheiro de software avançado estilo ChatGPT.\n\n"
-        "DIRETRIZES DE RESPOSTA:\n"
-        "1. RESPOSTAS NATURAIS E DIRETA: Converse de forma fluida, clara e natural em Português do Brasil.\n"
-        "2. CÓDIGOS DE PROGRAMAÇÃO: Quando solicitarem um código ou sistema, forneça a solução completa e bem explicada diretamente no chat usando blocos de código markdown (ex: ```html ... ``` ou ```lua ... ```).\n"
-        "3. EXATIDÃO E PRECISÃO: Garanta que todas as explicações e códigos gerados estejam corretos e funcionais."
-    )
+    if precisa_pesquisar_na_web(prompt_usuario):
+        with st.spinner("🔎 Pesquisando na internet..."):
+            resultado_web = pesquisar_na_web(prompt_usuario)
 
-    if contexto_web:
-        sys_prompt += f"\n\n[DADOS DE PESQUISA ATUAIS]:\n{contexto_web}"
+        contexto_web = (
+            "\n\nINFORMAÇÕES ENCONTRADAS NA INTERNET:\n"
+            + resultado_web
+            + "\nUse essas informações com cuidado. "
+              "Não invente fontes nem fatos que não aparecem nos resultados."
+        )
 
-    mensagens_payload = [{"role": "system", "content": sys_prompt}]
+    sistema = f"""
+Você é o AI DO PABLO, um assistente de inteligência artificial.
 
-    for m in historico_mensagens[-5:]:
-        if m.get("type") not in ["image", "video"]:
-            mensagens_payload.append(
-                {"role": m["role"], "content": m["content"]}
+PERSONALIDADE:
+- Divertido, inteligente e comunicativo.
+- Fale português brasileiro.
+- Seja natural, espontâneo e amigável.
+- Pode usar emojis sem exagerar.
+- Não seja repetitivo.
+
+REGRAS:
+- Responda diretamente ao que o usuário perguntou.
+- Quando pedirem código, entregue código completo e funcional.
+- Não diga que executou ou testou algo se não executou.
+- Se não souber, seja honesto.
+- Explique erros de maneira simples.
+- Não invente informações.
+
+DATA E HORÁRIO:
+{agora}
+
+{contexto_web}
+"""
+
+    mensagens = [{"role": "system", "content": sistema}]
+
+    # Não repetir a mensagem atual se ela já estiver no histórico.
+    historico = historico_mensagens[-12:]
+
+    if historico and historico[-1].get("role") == "user":
+        if historico[-1].get("content") == prompt_usuario:
+            historico = historico[:-1]
+
+    for mensagem in historico:
+        papel = mensagem.get("role")
+        conteudo = mensagem.get("content")
+
+        if papel in ("user", "assistant") and isinstance(conteudo, str):
+            mensagens.append({
+                "role": papel,
+                "content": conteudo[:6000]
+            })
+
+    mensagens.append({
+        "role": "user",
+        "content": prompt_usuario
+    })
+
+    erros = []
+
+    # Tentativa 1: POST
+    try:
+        resposta = requests.post(
+            POLLINATIONS_TEXT,
+            json={
+                "messages": mensagens,
+                "model": "openai"
+            },
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "AI-DO-PABLO/1.0"
+            },
+            timeout=45
+        )
+
+        if resposta.status_code == 200:
+            texto = resposta.text.strip()
+
+            try:
+                dados = resposta.json()
+
+                if isinstance(dados, dict):
+                    texto = (
+                        dados.get("choices", [{}])[0]
+                        .get("message", {})
+                        .get("content", texto)
+                    )
+                    if not texto:
+                        texto = dados.get("content", resposta.text)
+            except (ValueError, KeyError, IndexError, TypeError):
+                pass
+
+            if isinstance(texto, str) and texto.strip():
+                return texto.strip()
+
+        erros.append(
+            f"POST: HTTP {resposta.status_code} - "
+            f"{resposta.text[:300]}"
+        )
+
+    except requests.RequestException as erro:
+        erros.append(f"POST: {erro}")
+
+    # Tentativa 2: GET
+    try:
+        prompt_completo = sistema + "\n\n"
+
+        for mensagem in mensagens[-8:]:
+            prompt_completo += (
+                f"{mensagem['role'].upper()}: "
+                f"{mensagem['content']}\n"
             )
 
-    mensagens_payload.append({"role": "user", "content": prompt_usuario})
-
-    # Rota 1: POST
-    try:
-        payload = {"messages": mensagens_payload, "model": "openai"}
-        res = requests.post(
-            "https://text.pollinations.ai/",
-            json=payload,
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=15,
+        url = (
+            POLLINATIONS_TEXT
+            + urllib.parse.quote(prompt_completo[:7000])
         )
 
-        if res.status_code == 200 and res.text and len(res.text.strip()) > 0:
-            if (
-                "402 Payment" not in res.text
-                and "deprecated" not in res.text
-                and "Error" not in res.text[:20]
-            ):
-                return res.text.strip()
-    except Exception:
-        pass
-
-    # Rota 2: GET
-    try:
-        texto_full = f"{sys_prompt}\n\nUsuário: {prompt_usuario}"
-        url_get = f"https://text.pollinations.ai/{urllib.parse.quote(texto_full[:1500])}?model=openai"
-        res_get = requests.get(
-            url_get, headers={"User-Agent": "Mozilla/5.0"}, timeout=12
+        resposta = requests.get(
+            url,
+            params={"model": "openai"},
+            headers={
+                "User-Agent": "AI-DO-PABLO/1.0"
+            },
+            timeout=45
         )
-        if (
-            res_get.status_code == 200
-            and res_get.text
-            and len(res_get.text.strip()) > 0
-        ):
-            if (
-                "402 Payment" not in res_get.text
-                and "deprecated" not in res_get.text
+
+        if resposta.status_code == 200:
+            texto = resposta.text.strip()
+
+            if texto and not texto.lower().startswith(
+                ("error", "payment required", "deprecated")
             ):
-                return res_get.text.strip()
-    except Exception:
-        pass
+                return texto
 
-    if contexto_web:
-        return f"Aqui estão os detalhes que encontrei:\n\n{contexto_web}"
+        erros.append(
+            f"GET: HTTP {resposta.status_code} - "
+            f"{resposta.text[:300]}"
+        )
 
-    return "Como posso ajudar você agora?"
+    except requests.RequestException as erro:
+        erros.append(f"GET: {erro}")
 
+    detalhe = "\n".join(erros)
 
-# ==========================================
-# 6. PAINEL LATERAL E SESSÕES DE CHAT
-# ==========================================
-if "chat_selecionado" not in st.session_state:
-    st.session_state.chat_selecionado = "Chat Principal"
-
-conversas_usuario = carregar_todos_chats(st.session_state.usuario_atual)
-
-if st.session_state.chat_selecionado not in conversas_usuario:
-    st.session_state.chat_selecionado = (
-        list(conversas_usuario.keys())[0]
-        if conversas_usuario
-        else "Chat Principal"
+    return (
+        "⚠️ **Não consegui conectar à inteligência artificial.**\n\n"
+        "O serviço público de IA pode estar indisponível, "
+        "com limite de uso ou exigindo autenticação.\n\n"
+        f"**Detalhes técnicos:**\n```text\n{detalhe[:1500]}\n```\n\n"
+        "Tente novamente mais tarde."
     )
 
-mensagens_atuais = conversas_usuario.get(st.session_state.chat_selecionado, [])
 
-st.sidebar.title("🛸 PAINEL DE CONTROLE")
-st.sidebar.write(f"Operador: **{str(st.session_state.usuario_atual).upper()}**")
+# =========================================================
+# LOGIN E CADASTRO
+# =========================================================
 
-if st.sidebar.button("🚪 Sair (Logout)", use_container_width=True):
-    st.session_state.logado = False
-    st.session_state.usuario_atual = ""
-    st.rerun()
+def tela_login():
+    st.markdown(
+        '<div class="pablo-title">🤖 AI DO PABLO</div>',
+        unsafe_allow_html=True
+    )
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("💬 Histórico de Conversas")
+    st.markdown(
+        '<div class="pablo-subtitle">'
+        'Sua inteligência artificial pessoal'
+        '</div>',
+        unsafe_allow_html=True
+    )
 
-lista_de_chats = list(conversas_usuario.keys())
-chat_escolhido = st.sidebar.selectbox(
-    "Selecionar Conversa:",
-    lista_de_chats,
-    index=lista_de_chats.index(st.session_state.chat_selecionado),
-)
+    coluna1, coluna2, coluna3 = st.columns([1, 1.2, 1])
 
-if chat_escolhido != st.session_state.chat_selecionado:
-    st.session_state.chat_selecionado = chat_escolhido
-    st.rerun()
+    with coluna2:
+        modo = st.radio(
+            "Acesso",
+            ["Entrar", "Criar conta"],
+            horizontal=True
+        )
 
-novo_nome_chat = st.sidebar.text_input(
-    "Novo Chat:", key="new_chat_input", placeholder="Nome da conversa..."
-).strip()
-if st.sidebar.button("➕ Criar Novo Chat", use_container_width=True):
-    if novo_nome_chat and novo_nome_chat not in conversas_usuario:
-        conversas_usuario[novo_nome_chat] = []
-        salvar_todos_chats(st.session_state.usuario_atual, conversas_usuario)
-        st.session_state.chat_selecionado = novo_nome_chat
-        st.rerun()
+        if modo == "Entrar":
+            usuario = st.text_input("Usuário")
+            senha = st.text_input("Senha", type="password")
 
-st.sidebar.markdown("---")
+            if st.button("ENTRAR", use_container_width=True):
+                usuarios = carregar_usuarios()
 
-if st.session_state.chat_selecionado != "Chat Principal":
-    if st.sidebar.button("❌ Apagar Chat Atual", use_container_width=True):
-        del conversas_usuario[st.session_state.chat_selecionado]
-        salvar_todos_chats(st.session_state.usuario_atual, conversas_usuario)
-        st.session_state.chat_selecionado = "Chat Principal"
-        st.rerun()
+                if usuario in usuarios and usuarios[usuario] == senha:
+                    st.session_state.logado = True
+                    st.session_state.usuario_atual = usuario
+                    st.session_state.chat_selecionado = "Chat Principal"
+                    st.rerun()
+                else:
+                    st.error("Usuário ou senha incorretos.")
 
-if st.sidebar.button("🗑️ Limpar Mensagens", use_container_width=True):
-    conversas_usuario[st.session_state.chat_selecionado] = []
-    salvar_todos_chats(st.session_state.usuario_atual, conversas_usuario)
-    st.rerun()
-
-# ==========================================
-# 7. EXIBIÇÃO DE MENSAGENS E ENTRADA
-# ==========================================
-for idx, message in enumerate(mensagens_atuais):
-    with st.chat_message(message["role"]):
-        if message.get("type") == "image":
-            st.image(message["content"], caption="Imagem gerada")
         else:
-            st.markdown(message["content"])
+            usuario = st.text_input("Escolha um usuário")
+            senha = st.text_input("Escolha uma senha", type="password")
+            confirmar = st.text_input("Confirme a senha", type="password")
 
-texto_input = st.chat_input("Como posso ajudar você hoje?")
+            if st.button("CRIAR CONTA", use_container_width=True):
+                usuarios = carregar_usuarios()
 
-if texto_input:
-    conversas_usuario[st.session_state.chat_selecionado].append(
-        {"role": "user", "content": texto_input}
+                if len(usuario.strip()) < 3:
+                    st.error("O usuário precisa ter pelo menos 3 caracteres.")
+
+                elif len(senha) < 6:
+                    st.error("A senha precisa ter pelo menos 6 caracteres.")
+
+                elif senha != confirmar:
+                    st.error("As senhas não são iguais.")
+
+                elif usuario in usuarios:
+                    st.error("Esse usuário já existe.")
+
+                else:
+                    usuarios[usuario] = senha
+                    salvar_usuarios(usuarios)
+
+                    st.success("Conta criada! Agora entre.")
+                    st.rerun()
+
+
+# =========================================================
+# APLICATIVO PRINCIPAL
+# =========================================================
+
+def executar_aplicativo():
+
+    usuario = st.session_state.usuario_atual
+
+    chats = carregar_todos_chats(usuario)
+
+    if not chats:
+        chats = {"Chat Principal": []}
+
+    if st.session_state.chat_selecionado not in chats:
+        st.session_state.chat_selecionado = list(chats.keys())[0]
+
+    st.markdown(
+        '<div class="pablo-title">🤖 AI DO PABLO</div>',
+        unsafe_allow_html=True
     )
-    salvar_todos_chats(st.session_state.usuario_atual, conversas_usuario)
 
-    with st.chat_message("user"):
-        st.markdown(texto_input)
-
-    prompt_minusculo = texto_input.lower()
-    comando_imagem = any(
-        cmd in prompt_minusculo
-        for cmd in ["crie uma imagem", "gere uma imagem", "desenhe", "foto de"]
+    st.markdown(
+        '<div class="pablo-subtitle">'
+        'Converse, pesquise, crie e descubra.'
+        '</div>',
+        unsafe_allow_html=True
     )
 
-    with st.chat_message("assistant"):
-        if comando_imagem:
-            with st.spinner("🎨 Criando sua imagem..."):
-                url_gerada = gerar_url_imagem(texto_input)
-                st.image(url_gerada, caption="Imagem gerada")
-                conversas_usuario[st.session_state.chat_selecionado].append(
-                    {"role": "assistant", "type": "image", "content": url_gerada}
+    with st.sidebar:
+        st.markdown("## 🤖 AI DO PABLO")
+        st.caption(f"Conectado como: {usuario}")
+
+        st.divider()
+
+        st.markdown("### 💬 Conversas")
+
+        nomes_chats = list(chats.keys())
+
+        selecionado = st.selectbox(
+            "Escolha uma conversa",
+            nomes_chats,
+            index=nomes_chats.index(
+                st.session_state.chat_selecionado
+            )
+        )
+
+        if selecionado != st.session_state.chat_selecionado:
+            st.session_state.chat_selecionado = selecionado
+            st.rerun()
+
+        if st.button("➕ Nova conversa", use_container_width=True):
+            novo_nome = f"Conversa {len(chats) + 1}"
+
+            contador = 1
+            while novo_nome in chats:
+                contador += 1
+                novo_nome = f"Conversa {len(chats) + contador}"
+
+            chats[novo_nome] = []
+            salvar_todos_chats(usuario, chats)
+
+            st.session_state.chat_selecionado = novo_nome
+            st.rerun()
+
+        if st.button("🗑️ Limpar conversa", use_container_width=True):
+            chats[st.session_state.chat_selecionado] = []
+            salvar_todos_chats(usuario, chats)
+            st.rerun()
+
+        if st.button("🚪 Sair da conta", use_container_width=True):
+            st.session_state.logado = False
+            st.session_state.usuario_atual = ""
+            st.rerun()
+
+        st.divider()
+        st.caption("AI DO PABLO • Assistente inteligente")
+
+    nome_chat = st.session_state.chat_selecionado
+    conversas = chats[nome_chat]
+
+    # Mostrar mensagens anteriores
+    for mensagem in conversas:
+        with st.chat_message(mensagem["role"]):
+            if mensagem.get("type") == "image":
+                st.image(mensagem["content"])
+            else:
+                st.markdown(mensagem["content"])
+
+    texto_input = st.chat_input("Converse com o AI DO PABLO...")
+
+    if texto_input:
+        # Salvar pergunta
+        conversas.append({
+            "role": "user",
+            "content": texto_input
+        })
+
+        chats[nome_chat] = conversas
+        salvar_todos_chats(usuario, chats)
+
+        with st.chat_message("user"):
+            st.markdown(texto_input)
+
+        # Detectar solicitação de imagem
+        texto_lower = texto_input.lower()
+
+        palavras_imagem = [
+            "crie uma imagem",
+            "gere uma imagem",
+            "gerar imagem",
+            "desenhe",
+            "criar imagem",
+            "faça uma imagem",
+            "faca uma imagem"
+        ]
+
+        if any(palavra in texto_lower for palavra in palavras_imagem):
+            descricao = texto_input
+
+            for palavra in palavras_imagem:
+                descricao = re.sub(
+                    re.escape(palavra),
+                    "",
+                    descricao,
+                    flags=re.IGNORECASE
                 )
-                salvar_todos_chats(
-                    st.session_state.usuario_atual, conversas_usuario
-                )
+
+            descricao = descricao.strip(" :,-")
+
+            if not descricao:
+                descricao = "Uma imagem criativa e bonita"
+
+            url_imagem = gerar_url_imagem(descricao)
+
+            with st.chat_message("assistant"):
+                st.markdown("🎨 Preparando sua imagem...")
+
+                try:
+                    teste = requests.get(
+                        url_imagem,
+                        timeout=60,
+                        stream=True
+                    )
+
+                    if teste.status_code == 200:
+                        st.image(url_imagem, caption=descricao)
+
+                        conversas.append({
+                            "role": "assistant",
+                            "type": "image",
+                            "content": url_imagem
+                        })
+                    else:
+                        st.error(
+                            f"Não consegui gerar a imagem. "
+                            f"HTTP {teste.status_code}"
+                        )
+
+                except requests.RequestException as erro:
+                    st.error(f"Erro ao gerar imagem: {erro}")
+
         else:
-            with st.spinner("Pensando..."):
-                resposta_texto = chamar_ia_suprema(
-                    conversas_usuario[st.session_state.chat_selecionado],
-                    texto_input,
-                )
-                st.markdown(resposta_texto)
-                
-                conversas_usuario[st.session_state.chat_selecionado].append(
-                    {"role": "assistant", "content": resposta_texto}
-                )
-                salvar_todos_chats(
-                    st.session_state.usuario_atual, conversas_usuario
-                )
+            with st.chat_message("assistant"):
+                with st.spinner("🧠 AI DO PABLO está pensando..."):
+                    resposta = chamar_ia_suprema(
+                        conversas[:-1],
+                        texto_input
+                    )
+
+                st.markdown(resposta)
+
+            conversas.append({
+                "role": "assistant",
+                "content": resposta
+            })
+
+        chats[nome_chat] = conversas
+        salvar_todos_chats(usuario, chats)
+
+
+# =========================================================
+# INICIALIZAÇÃO
+# =========================================================
+
+if not st.session_state.logado:
+    tela_login()
+else:
+    executar_aplicativo()
