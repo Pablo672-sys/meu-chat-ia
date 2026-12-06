@@ -1,760 +1,404 @@
-
-import ast
-import datetime
+import hashlib
+import hmac
 import json
-import operator
 import os
 import re
+import secrets
 import time
-import urllib.parse
+from pathlib import Path
+from urllib.parse import quote_plus
 
 import requests
 import streamlit as st
+from groq import Groq
 
-try:
-    from bs4 import BeautifulSoup
-except ImportError:
-    BeautifulSoup = None
-
-
-# =========================================================
-# CONFIGURAÇÃO
-# =========================================================
+# ============================================================
+# ROCKET IA — versão atualizada
+# Motor: Groq Cloud | Pesquisa: DuckDuckGo | Imagens: Pollinations
+# ============================================================
 
 st.set_page_config(
-    page_title="AI DO PABLO",
-    page_icon="🤖",
-    layout="wide"
+    page_title="ROCKET IA",
+    page_icon="🚀",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-BANCO_USUARIOS = "usuarios_cadastrados.json"
+APP_DIR = Path(".")
+USERS_FILE = APP_DIR / "usuarios_cadastrados.json"
+HISTORY_PREFIX = "historico_"
+MODEL_ID = "openai/gpt-oss-120b"
+REQUEST_TIMEOUT = 20
 
-POLLINATIONS_TEXT = "https://text.pollinations.ai/"
-POLLINATIONS_IMAGE = "https://image.pollinations.ai/prompt/"
+SYSTEM_PROMPT = """
+Você é a ROCKET IA, uma assistente inteligente, clara, prática e confiável.
+Responda em português do Brasil, a menos que o usuário peça outro idioma.
 
-SESSION_DEFAULTS = {
+REGRAS DE QUALIDADE:
+1. Não invente fatos, fontes, links, resultados de testes ou funcionalidades.
+2. Quando não tiver certeza, diga claramente o que precisa ser confirmado.
+3. Em perguntas atuais, use os resultados de pesquisa fornecidos quando existirem.
+4. Diferencie fatos encontrados na pesquisa de explicações suas.
+5. Para programação, entregue soluções completas quando solicitado:
+   explique onde salvar cada arquivo, dependências, comandos para Windows/PowerShell
+   e como testar. Não diga que algo foi executado se não foi.
+6. Ao corrigir código, preserve a estrutura existente sempre que possível.
+7. Se houver erro, analise a mensagem concreta; não invente uma causa.
+8. Seja didática, organizada e objetiva. Não prometa perfeição nem ausência absoluta de erros.
+"""
+
+# ------------------------- Segurança / arquivos -------------------------
+
+def carregar_json(caminho: Path, padrao):
+    if not caminho.exists():
+        return padrao
+    try:
+        with caminho.open("r", encoding="utf-8") as arquivo:
+            dados = json.load(arquivo)
+        return dados
+    except (OSError, json.JSONDecodeError):
+        return padrao
+
+
+def salvar_json(caminho: Path, dados):
+    temporario = caminho.with_suffix(caminho.suffix + ".tmp")
+    with temporario.open("w", encoding="utf-8") as arquivo:
+        json.dump(dados, arquivo, ensure_ascii=False, indent=2)
+    temporario.replace(caminho)
+
+
+def hash_senha(senha: str, salt: bytes | None = None) -> str:
+    if salt is None:
+        salt = secrets.token_bytes(16)
+    derivada = hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), salt, 310_000)
+    return f"pbkdf2_sha256${salt.hex()}${derivada.hex()}"
+
+
+def verificar_senha(registro, senha: str):
+    # Compatibilidade: contas antigas guardavam a senha em texto puro.
+    if isinstance(registro, str) and registro.startswith("pbkdf2_sha256$"):
+        try:
+            _, salt_hex, hash_esperado = registro.split("$", 2)
+            calculado = hash_senha(senha, bytes.fromhex(salt_hex)).split("$", 2)[2]
+            return hmac.compare_digest(calculado, hash_esperado), False
+        except (ValueError, TypeError):
+            return False, False
+
+    if isinstance(registro, str):
+        return hmac.compare_digest(registro, senha), True
+    return False, False
+
+
+def nome_historico(usuario: str) -> Path:
+    seguro = re.sub(r"[^a-zA-Z0-9_-]", "_", usuario)[:40]
+    return APP_DIR / f"{HISTORY_PREFIX}{seguro}.json"
+
+
+def carregar_usuarios():
+    dados = carregar_json(USERS_FILE, {})
+    return dados if isinstance(dados, dict) else {}
+
+
+def salvar_historico(usuario, mensagens):
+    salvar_json(nome_historico(usuario), mensagens)
+
+
+def carregar_historico(usuario):
+    dados = carregar_json(nome_historico(usuario), [])
+    if not isinstance(dados, list):
+        return []
+    return [
+        item for item in dados
+        if isinstance(item, dict)
+        and item.get("role") in ("user", "assistant")
+        and isinstance(item.get("content"), str)
+    ]
+
+
+# ------------------------- Serviços externos -------------------------
+
+def obter_chave_groq():
+    chave = os.getenv("GROQ_API_KEY", "").strip()
+    if chave:
+        return chave
+    try:
+        return str(st.secrets.get("GROQ_API_KEY", "")).strip()
+    except Exception:
+        return ""
+
+
+def pesquisar_na_internet(termo: str, quantidade: int = 5) -> str:
+    """Pesquisa simples via DuckDuckGo HTML; pode falhar se o site bloquear scraping."""
+    url = "https://html.duckduckgo.com/html/"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/120 Safari/537.36"
+        )
+    }
+    try:
+        resposta = requests.post(
+            url,
+            data={"q": termo},
+            headers=headers,
+            timeout=REQUEST_TIMEOUT,
+        )
+        resposta.raise_for_status()
+
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(resposta.text, "html.parser")
+        resultados = []
+        for item in soup.select(".result")[:quantidade]:
+            titulo = item.select_one(".result__title")
+            trecho = item.select_one(".result__snippet")
+            link = item.select_one(".result__url")
+            if titulo or trecho:
+                resultados.append(
+                    "Título: " + (titulo.get_text(" ", strip=True) if titulo else "Não informado")
+                    + "\nTrecho: " + (trecho.get_text(" ", strip=True) if trecho else "Não informado")
+                    + "\nEndereço: " + (link.get_text(" ", strip=True) if link else "Não informado")
+                )
+        if resultados:
+            return "\n\n".join(resultados)
+        return "A pesquisa não retornou trechos legíveis."
+    except Exception as erro:
+        return f"Pesquisa indisponível nesta tentativa ({type(erro).__name__})."
+
+
+def gerar_url_imagem(descricao: str) -> str:
+    prompt = quote_plus(descricao)
+    seed = int(time.time())
+    return (
+        f"https://image.pollinations.ai/prompt/{prompt}"
+        f"?seed={seed}&width=1024&height=1024&nologo=true"
+    )
+
+
+def baixar_imagem(url: str):
+    resposta = requests.get(url, timeout=60)
+    resposta.raise_for_status()
+    tipo = resposta.headers.get("content-type", "image/jpeg")
+    extensao = "png" if "png" in tipo else "jpg"
+    return resposta.content, extensao
+
+
+def criar_cliente_groq():
+    chave = obter_chave_groq()
+    if not chave:
+        return None
+    return Groq(api_key=chave, timeout=90, max_retries=2)
+
+
+def responder_com_groq(prompt: str, historico: list, pesquisar: bool):
+    cliente = criar_cliente_groq()
+    if cliente is None:
+        raise RuntimeError(
+            "A chave GROQ_API_KEY não foi encontrada. Configure-a em "
+            "Streamlit → App settings → Secrets."
+        )
+
+    contexto_web = (
+        pesquisar_na_internet(prompt)
+        if pesquisar
+        else "Pesquisa na web não solicitada para esta mensagem."
+    )
+
+    sistema = (
+        SYSTEM_PROMPT
+        + "\n\nRESULTADOS DA PESQUISA (podem estar incompletos; confira antes de afirmar):\n"
+        + contexto_web
+    )
+
+    mensagens = [{"role": "system", "content": sistema}]
+    for item in historico[-12:]:
+        if item.get("role") in ("user", "assistant"):
+            mensagens.append({"role": item["role"], "content": item["content"]})
+    mensagens.append({"role": "user", "content": prompt})
+
+    resultado = cliente.chat.completions.create(
+        model=MODEL_ID,
+        messages=mensagens,
+        temperature=0.2,
+        max_completion_tokens=8192,
+    )
+    texto = resultado.choices[0].message.content
+    if not texto:
+        raise RuntimeError("A Groq retornou uma resposta vazia.")
+    return texto, contexto_web
+
+
+# ------------------------- Estado da aplicação -------------------------
+
+for chave, valor in {
     "logado": False,
-    "usuario_atual": "",
-    "chat_selecionado": "Chat Principal",
-    "mensagens": []
-}
-
-for chave, valor in SESSION_DEFAULTS.items():
+    "usuario_atual": None,
+    "messages": [],
+}.items():
     if chave not in st.session_state:
         st.session_state[chave] = valor
 
 
-# =========================================================
-# VISUAL
-# =========================================================
-
-st.markdown("""
-<style>
-.stApp {
-    background: #090d18;
-    color: #ffffff;
-}
-
-section[data-testid="stSidebar"] {
-    background: #10182a;
-}
-
-h1, h2, h3 {
-    color: #ffffff;
-}
-
-p, label {
-    color: #dce5ff;
-}
-
-.stButton > button {
-    background: linear-gradient(90deg, #635bff, #00b8ff);
-    color: white;
-    border: none;
-    border-radius: 12px;
-    font-weight: bold;
-    min-height: 42px;
-}
-
-.stButton > button:hover {
-    border: 1px solid #ffffff;
-    color: white;
-}
-
-div[data-testid="stChatMessage"] {
-    border-radius: 15px;
-    padding: 10px;
-    background: #111a2e;
-}
-
-div[data-testid="stChatInput"] {
-    border-radius: 15px;
-}
-
-.pablo-title {
-    text-align: center;
-    font-size: 44px;
-    font-weight: 900;
-    background: linear-gradient(90deg, #756bff, #00d4ff);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-}
-
-.pablo-subtitle {
-    text-align: center;
-    color: #9baed3;
-    margin-bottom: 25px;
-}
-</style>
-""", unsafe_allow_html=True)
-
-
-# =========================================================
-# BANCO DE USUÁRIOS
-# =========================================================
-
-def carregar_usuarios():
-    if os.path.exists(BANCO_USUARIOS):
-        try:
-            with open(BANCO_USUARIOS, "r", encoding="utf-8") as arquivo:
-                dados = json.load(arquivo)
-                if isinstance(dados, dict):
-                    return dados
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    return {}
-
-
-def salvar_usuarios(usuarios):
-    with open(BANCO_USUARIOS, "w", encoding="utf-8") as arquivo:
-        json.dump(usuarios, arquivo, ensure_ascii=False, indent=4)
-
-
-# =========================================================
-# HISTÓRICO DE CONVERSAS
-# =========================================================
-
-def arquivo_chats(usuario):
-    nome_seguro = re.sub(r"[^a-zA-Z0-9_-]", "_", usuario)
-    return f"chats_salvos_{nome_seguro}.json"
-
-
-def carregar_todos_chats(usuario):
-    caminho = arquivo_chats(usuario)
-
-    if os.path.exists(caminho):
-        try:
-            with open(caminho, "r", encoding="utf-8") as arquivo:
-                dados = json.load(arquivo)
-                if isinstance(dados, dict):
-                    return dados
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    return {"Chat Principal": []}
-
-
-def salvar_todos_chats(usuario, chats):
-    with open(arquivo_chats(usuario), "w", encoding="utf-8") as arquivo:
-        json.dump(chats, arquivo, ensure_ascii=False, indent=4)
-
-
-# =========================================================
-# PESQUISA NA INTERNET
-# =========================================================
-
-@st.cache_data(show_spinner=False, ttl=1800)
-def pesquisar_na_web(termo):
-    url = "https://html.duckduckgo.com/html/"
-
-    try:
-        resposta = requests.get(
-            url,
-            params={"q": termo},
-            headers={
-                "User-Agent": "Mozilla/5.0"
-            },
-            timeout=12
-        )
-
-        resposta.raise_for_status()
-
-        if BeautifulSoup is None:
-            return "A pesquisa foi acessada, mas a biblioteca beautifulsoup4 não está instalada."
-
-        soup = BeautifulSoup(resposta.text, "html.parser")
-
-        resultados = []
-
-        for item in soup.select(".result")[:5]:
-            titulo = item.select_one(".result__title")
-            trecho = item.select_one(".result__snippet")
-
-            if titulo and trecho:
-                resultados.append(
-                    f"TÍTULO: {titulo.get_text(' ', strip=True)}\n"
-                    f"RESUMO: {trecho.get_text(' ', strip=True)}"
-                )
-
-        if not resultados:
-            return "Não encontrei resultados úteis para essa pesquisa."
-
-        return "\n\n".join(resultados)
-
-    except requests.RequestException as erro:
-        return f"Não consegui pesquisar na internet: {erro}"
-
-
-def precisa_pesquisar_na_web(texto):
-    texto = texto.lower().strip()
-
-    palavras = [
-        "pesquise", "pesquisar", "procure", "procura",
-        "na internet", "notícias", "noticia",
-        "atualmente", "hoje", "preço", "quanto custa",
-        "quem criou", "quem inventou", "quando lançou",
-        "quando lancou", "últimas novidades", "últimas notícias",
-        "site oficial", "fonte", "pesquisa sobre"
-    ]
-
-    return any(palavra in texto for palavra in palavras)
-
-
-# =========================================================
-# CÁLCULOS SEGUROS
-# =========================================================
-
-OPERADORES = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.Pow: operator.pow,
-    ast.Mod: operator.mod,
-    ast.USub: operator.neg,
-    ast.UAdd: operator.pos
-}
-
-
-def avaliar_conta(no):
-    if isinstance(no, ast.Constant):
-        if isinstance(no.value, (int, float)) and not isinstance(no.value, bool):
-            return no.value
-
-    if isinstance(no, ast.BinOp):
-        tipo = type(no.op)
-
-        if tipo not in OPERADORES:
-            raise ValueError("Operação não permitida.")
-
-        esquerda = avaliar_conta(no.left)
-        direita = avaliar_conta(no.right)
-
-        if isinstance(no.op, ast.Pow) and abs(direita) > 10:
-            raise ValueError("Expoente muito grande.")
-
-        resultado = OPERADORES[tipo](esquerda, direita)
-
-        if abs(resultado) > 10**100:
-            raise ValueError("Resultado muito grande.")
-
-        return resultado
-
-    if isinstance(no, ast.UnaryOp):
-        tipo = type(no.op)
-
-        if tipo not in OPERADORES:
-            raise ValueError("Operação não permitida.")
-
-        return OPERADORES[tipo](avaliar_conta(no.operand))
-
-    raise ValueError("Expressão não permitida.")
-
-
-def resolver_calculo(texto):
-    texto_limpo = texto.lower().strip()
-
-    texto_limpo = re.sub(
-        r"^(quanto é|quanto e|calcule|calcula|resolva|resolva a conta)\s*",
-        "",
-        texto_limpo
-    )
-
-    texto_limpo = texto_limpo.replace(",", ".")
-    texto_limpo = texto_limpo.replace("×", "*")
-    texto_limpo = texto_limpo.replace("÷", "/")
-    texto_limpo = texto_limpo.replace("^", "**")
-
-    if not re.fullmatch(r"[0-9+\-*/().%\s*]+", texto_limpo):
-        return None
-
-    if not re.search(r"[+\-*/%]", texto_limpo):
-        return None
-
-    try:
-        arvore = ast.parse(texto_limpo, mode="eval")
-        resultado = avaliar_conta(arvore.body)
-
-        return f"O resultado é **{resultado:,}**.".replace(",", ".")
-
-    except Exception:
-        return None
-
-
-# =========================================================
-# GERAÇÃO DE IMAGENS
-# =========================================================
-
-def gerar_url_imagem(prompt):
-    texto = urllib.parse.quote(prompt)
-
-    seed = int(time.time())
-
-    return (
-        f"{POLLINATIONS_IMAGE}{texto}"
-        f"?width=1024&height=1024"
-        f"&seed={seed}&nologo=true"
-    )
-
-
-# =========================================================
-# CONEXÃO COM A INTELIGÊNCIA ARTIFICIAL
-# =========================================================
-
-def chamar_ia_suprema(historico_mensagens, prompt_usuario):
-
-    prompt_usuario = prompt_usuario.strip()
-
-    if not prompt_usuario:
-        return "Pode mandar sua pergunta! 😄"
-
-    agora = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
-
-    # Resposta rápida de horário
-    if any(x in prompt_usuario.lower() for x in [
-        "que horas são", "que horas sao", "horário atual",
-        "horario atual"
-    ]):
-        return f"Agora são {datetime.datetime.now().strftime('%H:%M')}! ⏰"
-
-    # Cálculos
-    calculo = resolver_calculo(prompt_usuario)
-
-    if calculo:
-        return calculo
-
-    contexto_web = ""
-
-    if precisa_pesquisar_na_web(prompt_usuario):
-        with st.spinner("🔎 Pesquisando na internet..."):
-            resultado_web = pesquisar_na_web(prompt_usuario)
-
-        contexto_web = (
-            "\n\nINFORMAÇÕES ENCONTRADAS NA INTERNET:\n"
-            + resultado_web
-            + "\nUse essas informações com cuidado. "
-              "Não invente fontes nem fatos que não aparecem nos resultados."
-        )
-
-    sistema = f"""
-Você é o AI DO PABLO, um assistente de inteligência artificial.
-
-PERSONALIDADE:
-- Divertido, inteligente e comunicativo.
-- Fale português brasileiro.
-- Seja natural, espontâneo e amigável.
-- Pode usar emojis sem exagerar.
-- Não seja repetitivo.
-
-REGRAS:
-- Responda diretamente ao que o usuário perguntou.
-- Quando pedirem código, entregue código completo e funcional.
-- Não diga que executou ou testou algo se não executou.
-- Se não souber, seja honesto.
-- Explique erros de maneira simples.
-- Não invente informações.
-
-DATA E HORÁRIO:
-{agora}
-
-{contexto_web}
-"""
-
-    mensagens = [{"role": "system", "content": sistema}]
-
-    # Não repetir a mensagem atual se ela já estiver no histórico.
-    historico = historico_mensagens[-12:]
-
-    if historico and historico[-1].get("role") == "user":
-        if historico[-1].get("content") == prompt_usuario:
-            historico = historico[:-1]
-
-    for mensagem in historico:
-        papel = mensagem.get("role")
-        conteudo = mensagem.get("content")
-
-        if papel in ("user", "assistant") and isinstance(conteudo, str):
-            mensagens.append({
-                "role": papel,
-                "content": conteudo[:6000]
-            })
-
-    mensagens.append({
-        "role": "user",
-        "content": prompt_usuario
-    })
-
-    erros = []
-
-    # Tentativa 1: POST
-    try:
-        resposta = requests.post(
-            POLLINATIONS_TEXT,
-            json={
-                "messages": mensagens,
-                "model": "openai"
-            },
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "AI-DO-PABLO/1.0"
-            },
-            timeout=45
-        )
-
-        if resposta.status_code == 200:
-            texto = resposta.text.strip()
-
-            try:
-                dados = resposta.json()
-
-                if isinstance(dados, dict):
-                    texto = (
-                        dados.get("choices", [{}])[0]
-                        .get("message", {})
-                        .get("content", texto)
-                    )
-                    if not texto:
-                        texto = dados.get("content", resposta.text)
-            except (ValueError, KeyError, IndexError, TypeError):
-                pass
-
-            if isinstance(texto, str) and texto.strip():
-                return texto.strip()
-
-        erros.append(
-            f"POST: HTTP {resposta.status_code} - "
-            f"{resposta.text[:300]}"
-        )
-
-    except requests.RequestException as erro:
-        erros.append(f"POST: {erro}")
-
-    # Tentativa 2: GET
-    try:
-        prompt_completo = sistema + "\n\n"
-
-        for mensagem in mensagens[-8:]:
-            prompt_completo += (
-                f"{mensagem['role'].upper()}: "
-                f"{mensagem['content']}\n"
-            )
-
-        url = (
-            POLLINATIONS_TEXT
-            + urllib.parse.quote(prompt_completo[:7000])
-        )
-
-        resposta = requests.get(
-            url,
-            params={"model": "openai"},
-            headers={
-                "User-Agent": "AI-DO-PABLO/1.0"
-            },
-            timeout=45
-        )
-
-        if resposta.status_code == 200:
-            texto = resposta.text.strip()
-
-            if texto and not texto.lower().startswith(
-                ("error", "payment required", "deprecated")
-            ):
-                return texto
-
-        erros.append(
-            f"GET: HTTP {resposta.status_code} - "
-            f"{resposta.text[:300]}"
-        )
-
-    except requests.RequestException as erro:
-        erros.append(f"GET: {erro}")
-
-    detalhe = "\n".join(erros)
-
-    return (
-        "⚠️ **Não consegui conectar à inteligência artificial.**\n\n"
-        "O serviço público de IA pode estar indisponível, "
-        "com limite de uso ou exigindo autenticação.\n\n"
-        f"**Detalhes técnicos:**\n```text\n{detalhe[:1500]}\n```\n\n"
-        "Tente novamente mais tarde."
-    )
-
-
-# =========================================================
-# LOGIN E CADASTRO
-# =========================================================
-
-def tela_login():
-    st.markdown(
-        '<div class="pablo-title">🤖 AI DO PABLO</div>',
-        unsafe_allow_html=True
-    )
-
-    st.markdown(
-        '<div class="pablo-subtitle">'
-        'Sua inteligência artificial pessoal'
-        '</div>',
-        unsafe_allow_html=True
-    )
-
-    coluna1, coluna2, coluna3 = st.columns([1, 1.2, 1])
-
-    with coluna2:
-        modo = st.radio(
-            "Acesso",
-            ["Entrar", "Criar conta"],
-            horizontal=True
-        )
-
-        if modo == "Entrar":
-            usuario = st.text_input("Usuário")
-            senha = st.text_input("Senha", type="password")
-
-            if st.button("ENTRAR", use_container_width=True):
-                usuarios = carregar_usuarios()
-
-                if usuario in usuarios and usuarios[usuario] == senha:
-                    st.session_state.logado = True
-                    st.session_state.usuario_atual = usuario
-                    st.session_state.chat_selecionado = "Chat Principal"
-                    st.rerun()
-                else:
-                    st.error("Usuário ou senha incorretos.")
-
-        else:
-            usuario = st.text_input("Escolha um usuário")
-            senha = st.text_input("Escolha uma senha", type="password")
-            confirmar = st.text_input("Confirme a senha", type="password")
-
-            if st.button("CRIAR CONTA", use_container_width=True):
-                usuarios = carregar_usuarios()
-
-                if len(usuario.strip()) < 3:
-                    st.error("O usuário precisa ter pelo menos 3 caracteres.")
-
-                elif len(senha) < 6:
-                    st.error("A senha precisa ter pelo menos 6 caracteres.")
-
-                elif senha != confirmar:
-                    st.error("As senhas não são iguais.")
-
-                elif usuario in usuarios:
-                    st.error("Esse usuário já existe.")
-
-                else:
-                    usuarios[usuario] = senha
-                    salvar_usuarios(usuarios)
-
-                    st.success("Conta criada! Agora entre.")
-                    st.rerun()
-
-
-# =========================================================
-# APLICATIVO PRINCIPAL
-# =========================================================
-
-def executar_aplicativo():
-
+# ------------------------- Interface -------------------------
+
+st.title("🚀 ROCKET IA")
+st.caption("Super pesquisa • Programação • Conversas • Geração de imagens")
+st.divider()
+
+if not st.session_state.logado:
+    aba_login, aba_cadastro = st.tabs(["🔑 Entrar", "📝 Criar conta"])
+
+    with aba_login:
+        st.subheader("Acessar sua conta")
+        usuario = st.text_input("Usuário", key="login_usuario").strip().lower()
+        senha = st.text_input("Senha", type="password", key="login_senha")
+
+        if st.button("Entrar na ROCKET IA", type="primary", use_container_width=True):
+            usuarios = carregar_usuarios()
+            registro = usuarios.get(usuario)
+            valido, era_antiga = verificar_senha(registro, senha) if registro is not None else (False, False)
+
+            if valido:
+                if era_antiga:
+                    usuarios[usuario] = hash_senha(senha)
+                    salvar_json(USERS_FILE, usuarios)
+                st.session_state.logado = True
+                st.session_state.usuario_atual = usuario
+                st.session_state.messages = carregar_historico(usuario)
+                st.rerun()
+            else:
+                st.error("Usuário ou senha incorretos.")
+
+    with aba_cadastro:
+        st.subheader("Criar novo operador")
+        novo_usuario = st.text_input("Novo usuário", key="cadastro_usuario").strip().lower()
+        nova_senha = st.text_input("Nova senha", type="password", key="cadastro_senha")
+        confirmar = st.text_input("Confirmar senha", type="password", key="cadastro_confirmar")
+
+        if st.button("Criar conta", use_container_width=True):
+            usuarios = carregar_usuarios()
+            if not re.fullmatch(r"[a-z0-9_-]{3,24}", novo_usuario):
+                st.warning("Use de 3 a 24 caracteres: letras sem acento, números, _ ou -.")
+            elif len(nova_senha) < 8:
+                st.warning("A senha precisa ter pelo menos 8 caracteres.")
+            elif nova_senha != confirmar:
+                st.error("As senhas não coincidem.")
+            elif novo_usuario in usuarios:
+                st.error("Esse usuário já existe.")
+            else:
+                usuarios[novo_usuario] = hash_senha(nova_senha)
+                salvar_json(USERS_FILE, usuarios)
+                st.success("Conta criada! Agora entre pela aba Entrar.")
+
+else:
     usuario = st.session_state.usuario_atual
 
-    chats = carregar_todos_chats(usuario)
-
-    if not chats:
-        chats = {"Chat Principal": []}
-
-    if st.session_state.chat_selecionado not in chats:
-        st.session_state.chat_selecionado = list(chats.keys())[0]
-
-    st.markdown(
-        '<div class="pablo-title">🤖 AI DO PABLO</div>',
-        unsafe_allow_html=True
-    )
-
-    st.markdown(
-        '<div class="pablo-subtitle">'
-        'Converse, pesquise, crie e descubra.'
-        '</div>',
-        unsafe_allow_html=True
-    )
-
     with st.sidebar:
-        st.markdown("## 🤖 AI DO PABLO")
-        st.caption(f"Conectado como: {usuario}")
-
+        st.title("🛸 SYSTEM CONTROL")
+        st.write(f"Operador: **{usuario.upper()}**")
+        st.metric("Mensagens enviadas", sum(1 for m in st.session_state.messages if m["role"] == "user"))
+        st.markdown("### ⚙️ Motor ativo")
+        st.code(f"Modelo: {MODEL_ID}\nEngine: Groq Cloud\nPesquisa: DuckDuckGo\nImagens: Pollinations")
+        st.caption("A Groq aplica limites de uso conforme o plano da conta.")
         st.divider()
 
-        st.markdown("### 💬 Conversas")
-
-        nomes_chats = list(chats.keys())
-
-        selecionado = st.selectbox(
-            "Escolha uma conversa",
-            nomes_chats,
-            index=nomes_chats.index(
-                st.session_state.chat_selecionado
-            )
-        )
-
-        if selecionado != st.session_state.chat_selecionado:
-            st.session_state.chat_selecionado = selecionado
-            st.rerun()
-
-        if st.button("➕ Nova conversa", use_container_width=True):
-            novo_nome = f"Conversa {len(chats) + 1}"
-
-            contador = 1
-            while novo_nome in chats:
-                contador += 1
-                novo_nome = f"Conversa {len(chats) + contador}"
-
-            chats[novo_nome] = []
-            salvar_todos_chats(usuario, chats)
-
-            st.session_state.chat_selecionado = novo_nome
-            st.rerun()
-
+        pesquisar_padrao = st.toggle("Pesquisar na web por padrão", value=True)
         if st.button("🗑️ Limpar conversa", use_container_width=True):
-            chats[st.session_state.chat_selecionado] = []
-            salvar_todos_chats(usuario, chats)
+            st.session_state.messages = []
+            salvar_historico(usuario, [])
             st.rerun()
 
-        if st.button("🚪 Sair da conta", use_container_width=True):
+        if st.button("🚪 Encerrar sessão", use_container_width=True):
             st.session_state.logado = False
-            st.session_state.usuario_atual = ""
+            st.session_state.usuario_atual = None
+            st.session_state.messages = []
             st.rerun()
 
-        st.divider()
-        st.caption("AI DO PABLO • Assistente inteligente")
-
-    nome_chat = st.session_state.chat_selecionado
-    conversas = chats[nome_chat]
-
-    # Mostrar mensagens anteriores
-    for mensagem in conversas:
+    # Histórico
+    for indice, mensagem in enumerate(st.session_state.messages):
         with st.chat_message(mensagem["role"]):
             if mensagem.get("type") == "image":
-                st.image(mensagem["content"])
+                st.image(mensagem["content"], caption=mensagem.get("prompt_user", "Imagem gerada"))
+                try:
+                    dados, ext = baixar_imagem(mensagem["content"])
+                    st.download_button(
+                        "📥 Baixar imagem",
+                        data=dados,
+                        file_name=f"rocket_ia_{indice}.{ext}",
+                        mime=f"image/{'png' if ext == 'png' else 'jpeg'}",
+                        key=f"download_hist_{indice}",
+                    )
+                except Exception:
+                    st.caption("Não foi possível baixar esta imagem novamente pelo link salvo.")
             else:
                 st.markdown(mensagem["content"])
 
-    texto_input = st.chat_input("Converse com o AI DO PABLO...")
+    if not st.session_state.messages:
+        st.info("Olá! Sou a ROCKET IA. Pode pedir explicações, pesquisas, códigos ou imagens.")
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("💡 Fato científico", use_container_width=True):
+                st.session_state.prompt_rapido = "Conte um fato científico surpreendente e explique como sabemos que é verdadeiro."
+                st.rerun()
+        with col2:
+            if st.button("🎨 Criar imagem futurista", use_container_width=True):
+                st.session_state.prompt_rapido = "Crie uma imagem de um carro esportivo futurista cyberpunk."
+                st.rerun()
 
-    if texto_input:
-        # Salvar pergunta
-        conversas.append({
-            "role": "user",
-            "content": texto_input
-        })
+    prompt = st.chat_input("Pergunte algo, peça um código ou solicite uma imagem...")
+    if "prompt_rapido" in st.session_state:
+        prompt = st.session_state.pop("prompt_rapido")
 
-        chats[nome_chat] = conversas
-        salvar_todos_chats(usuario, chats)
+    if prompt:
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        salvar_historico(usuario, st.session_state.messages)
 
-        with st.chat_message("user"):
-            st.markdown(texto_input)
+        texto_lower = prompt.lower()
+        gatilhos_imagem = (
+            "crie uma imagem", "gere uma imagem", "gerar uma imagem",
+            "faça uma imagem", "desenhe", "crie uma foto", "gere uma foto",
+        )
+        gatilho = next((g for g in gatilhos_imagem if g in texto_lower), None)
 
-        # Detectar solicitação de imagem
-        texto_lower = texto_input.lower()
-
-        palavras_imagem = [
-            "crie uma imagem",
-            "gere uma imagem",
-            "gerar imagem",
-            "desenhe",
-            "criar imagem",
-            "faça uma imagem",
-            "faca uma imagem"
-        ]
-
-        if any(palavra in texto_lower for palavra in palavras_imagem):
-            descricao = texto_input
-
-            for palavra in palavras_imagem:
-                descricao = re.sub(
-                    re.escape(palavra),
-                    "",
-                    descricao,
-                    flags=re.IGNORECASE
-                )
-
-            descricao = descricao.strip(" :,-")
-
+        if gatilho:
+            descricao = prompt[texto_lower.find(gatilho) + len(gatilho):].strip(" :,-")
             if not descricao:
-                descricao = "Uma imagem criativa e bonita"
-
-            url_imagem = gerar_url_imagem(descricao)
-
+                descricao = prompt
             with st.chat_message("assistant"):
-                st.markdown("🎨 Preparando sua imagem...")
-
-                try:
-                    teste = requests.get(
-                        url_imagem,
-                        timeout=60,
-                        stream=True
-                    )
-
-                    if teste.status_code == 200:
-                        st.image(url_imagem, caption=descricao)
-
-                        conversas.append({
+                with st.spinner("🎨 Preparando a imagem..."):
+                    url = gerar_url_imagem(descricao)
+                    try:
+                        dados, ext = baixar_imagem(url)
+                        st.image(dados, caption=f"Imagem: {descricao}")
+                        st.download_button(
+                            "📥 Baixar imagem",
+                            data=dados,
+                            file_name=f"rocket_ia_{int(time.time())}.{ext}",
+                            mime=f"image/{'png' if ext == 'png' else 'jpeg'}",
+                        )
+                        st.session_state.messages.append({
                             "role": "assistant",
                             "type": "image",
-                            "content": url_imagem
+                            "content": url,
+                            "prompt_user": descricao,
                         })
-                    else:
-                        st.error(
-                            f"Não consegui gerar a imagem. "
-                            f"HTTP {teste.status_code}"
-                        )
-
-                except requests.RequestException as erro:
-                    st.error(f"Erro ao gerar imagem: {erro}")
+                        salvar_historico(usuario, st.session_state.messages)
+                    except Exception as erro:
+                        st.error(f"Não consegui gerar/baixar a imagem agora: {erro}")
+            st.rerun()
 
         else:
             with st.chat_message("assistant"):
-                with st.spinner("🧠 AI DO PABLO está pensando..."):
-                    resposta = chamar_ia_suprema(
-                        conversas[:-1],
-                        texto_input
-                    )
-
-                st.markdown(resposta)
-
-            conversas.append({
-                "role": "assistant",
-                "content": resposta
-            })
-
-        chats[nome_chat] = conversas
-        salvar_todos_chats(usuario, chats)
-
-
-# =========================================================
-# INICIALIZAÇÃO
-# =========================================================
-
-if not st.session_state.logado:
-    tela_login()
-else:
-    executar_aplicativo()
+                try:
+                    with st.spinner("🧠 A ROCKET IA está pensando..."):
+                        resposta, contexto = responder_com_groq(
+                            prompt,
+                            st.session_state.messages[:-1],
+                            pesquisar=pesquisar_padrao,
+                        )
+                    st.markdown(resposta)
+                    st.session_state.messages.append({"role": "assistant", "content": resposta})
+                    salvar_historico(usuario, st.session_state.messages)
+                except Exception as erro:
+                    st.error(f"Não consegui concluir esta resposta: {erro}")
+                    st.caption("Confira a chave, o acesso ao modelo e os limites da sua conta Groq.")
